@@ -41,6 +41,14 @@ export async function onRequest({ request, env, params }) {
     // Files other than photos/videos (ZIP, PDF, RAW...) always download; ?dl=1 forces download for media too
     if (url.searchParams.has("dl") || !isMedia) h.set("content-disposition", `attachment; filename="${key.split("/").pop()}"`);
     h.set("x-content-type-options", "nosniff");
+    // Range responses need exact byte info, otherwise browsers won't play video
+    if (obj.range) {
+      const { offset, length } = obj.range;
+      h.set("content-range", `bytes ${offset}-${offset + length - 1}/${obj.size}`);
+      h.set("content-length", String(length));
+    } else {
+      h.set("content-length", String(obj.size));
+    }
     return new Response(obj.body, { status: obj.range ? 206 : 200, headers: h });
   }
 

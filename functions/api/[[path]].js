@@ -5,7 +5,28 @@ const sha256 = async s => [...new Uint8Array(await crypto.subtle.digest("SHA-256
   .map(b => b.toString(16).padStart(2, "0")).join("");
 const sid = req => (req.headers.get("cookie") || "").match(/(?:^|;\s*)sid=(\w+)/)?.[1];
 const toProject = r => ({ ...r, slide: !!r.slide, photos: JSON.parse(r.photos || "[]") });
-const withUrls = (p, q) => ({ ...p, photos: p.photos.map(k => `/api/media/${k}?${q}`) });
+const withUrls = (p, q) => ({
+  ...p,
+  photos: p.photos.map(k => `/api/media/${k.split("/").map(encodeURIComponent).join("/")}?${q}`),
+});
+
+// Every file actually stored in a project's R2 folder
+async function listStored(env, pid) {
+  const keys = [];
+  let cursor;
+  do {
+    const l = await env.PHOTOS.list({ prefix: pid + "/", cursor });
+    keys.push(...l.objects.map(o => o.key));
+    cursor = l.truncated ? l.cursor : undefined;
+  } while (cursor);
+  return keys;
+}
+
+// Files that exist in R2: saved order first, then any extra files found in the folder
+async function photosFor(env, pid, stored) {
+  const existing = new Set(await listStored(env, pid));
+  return [...new Set([...stored.filter(k => existing.has(k)), ...existing])];
+}
 
 async function isAdmin(req, env) {
   const id = sid(req);
@@ -70,7 +91,14 @@ export async function onRequest({ request, env, params }) {
   // Public projects for the slider and portfolio (customer names never leave the server)
   if (r === "projects") {
     const { results } = await env.DB.prepare("SELECT * FROM projects WHERE visibility='public' ORDER BY date DESC").all();
-    return json(results.map(toProject).map(({ customer, ...x }) => withUrls(x, "v=1")));
+    const out = [];
+    for (const row of results) {
+      const x = toProject(row);
+      x.photos = await photosFor(env, x.id, x.photos);
+      const { customer, ...rest } = x;
+      out.push(withUrls(rest, "v=1"));
+    }
+    return json(out);
   }
 
   // Customer private gallery via share link
@@ -78,7 +106,9 @@ export async function onRequest({ request, env, params }) {
     const row = await env.DB.prepare(`SELECT p.* FROM shares s JOIN projects p ON p.id=s.project_id
       WHERE s.token=? AND (s.expires IS NULL OR s.expires>?)`).bind(p[1], Date.now()).first();
     if (!row) return json({ error: "This link has expired or was revoked." }, 404);
-    return json(withUrls(toProject(row), `t=${p[1]}`));
+    const proj = toProject(row);
+    proj.photos = await photosFor(env, proj.id, proj.photos);
+    return json(withUrls(proj, `t=${p[1]}`));
   }
 
   if (p[0] === "admin") {
@@ -100,7 +130,7 @@ export async function onRequest({ request, env, params }) {
       return json({ ok: true });
     }
 
-    // One file per request (keep under about 100MB; bigger files go through rclone to R2)
+    // One file per request (keep under about 100MB; bigger files go through Cyberduck/rclone to R2)
     if (r === "admin/upload" && m === "POST") {
       const pid = url.searchParams.get("pid");
       if (!/^[\w-]+$/.test(pid || "")) return json({ error: "Bad project id" }, 400);

@@ -12,6 +12,9 @@ const safeName = s => (s || "").replace(/[\/\\?#%*:|"<>]/g, "-").replace(/\s+/g,
 // Gallery links use a short hash of each file's storage key, never the file name
 const fileId = async key => (await sha256(key)).slice(0, 24);
 
+// File extension, kept in the URL so the browser and front end know if a file is a photo or video
+const fileExt = key => (key.split(".").pop() || "bin").toLowerCase().replace(/[^\w]/g, "");
+
 // Folder for a project: its own name (new projects) or its ID (projects created before this change)
 const folderOf = row => row.folder || row.id;
 
@@ -36,7 +39,7 @@ async function listKeys(env, prefix) {
 async function galleryOf(env, row, q) {
   const keys = await listKeys(env, folderOf(row) + "/");
   const photos = [];
-  for (const k of keys) photos.push(`/api/media/${row.id}/${await fileId(k)}${q ? "?" + q : ""}`);
+  for (const k of keys) photos.push(`/api/media/${row.id}/${await fileId(k)}.${fileExt(k)}${q ? "?" + q : ""}`);
   return { ...toProject(row), photos };
 }
 
@@ -63,9 +66,10 @@ export async function onRequest({ request, env, params }) {
   const m = request.method;
   const admin = await isAdmin(request, env);
 
-  // Files from R2: /api/media/<project-id>/<file-code>
+  // Files from R2: /api/media/<project-id>/<file-code>.<ext>  (older links without the extension still work)
   if (p[0] === "media") {
-    const [, pid, fid] = p;
+    const pid = p[1];
+    const fid = (p[2] || "").split(".")[0];
     const row = pid && fid && await env.DB.prepare("SELECT id, visibility, folder FROM projects WHERE id=?").bind(pid).first();
     if (!row) return json({ error: "Not found" }, 404);
     const t = url.searchParams.get("t");
@@ -79,7 +83,7 @@ export async function onRequest({ request, env, params }) {
     if (!obj) return json({ error: "Not found" }, 404);
 
     const name = key.split("/").pop();
-    const ext = name.split(".").pop().toLowerCase();
+    const ext = fileExt(key);
     const h = new Headers();
     obj.writeHttpMetadata(h);
     if (!h.get("content-type")) h.set("content-type", types[ext] || "application/octet-stream");
@@ -171,7 +175,7 @@ export async function onRequest({ request, env, params }) {
       await env.PHOTOS.put(key, request.body, {
         httpMetadata: { contentType: request.headers.get("content-type") || types[ext] || "application/octet-stream" },
       });
-      return json({ key, url: `/api/media/${row.id}/${await fileId(key)}` });
+      return json({ key, url: `/api/media/${row.id}/${await fileId(key)}.${ext}` });
     }
 
     if (r === "admin/share" && m === "POST") {
